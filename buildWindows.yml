@@ -1,0 +1,109 @@
+name: Build Windows EXE
+
+# Manual execution only. No push, pull_request, or schedule triggers.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: homework-server-windows-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout private repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12 x64
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          architecture: x64
+
+      - name: Extract source
+        run: |
+          Expand-Archive -Path homeworkServerBuildSource.zip -DestinationPath source -ErrorAction Stop
+          if (!(Test-Path 'source/homeworkServer/teacherApp.py')) { throw 'Source archive structure is incorrect' }
+
+      - name: Verify offline wheels
+        working-directory: source/homeworkServer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($line in Get-Content wheelhouseChecksums.txt) {
+            if ($line -match '^([0-9a-fA-F]{64})  (.+)$') {
+              $expected = $Matches[1]
+              $name = $Matches[2]
+              $actual = (Get-FileHash -Algorithm SHA256 (Join-Path wheelhouse $name)).Hash
+              if ($actual -ne $expected) { throw "Wheel checksum mismatch: $name" }
+            } elseif ($line.Trim()) {
+              throw "Malformed checksum: $line"
+            }
+          }
+
+      - name: Create isolated build environment
+        working-directory: source/homeworkServer
+        run: python -m venv .venv
+
+      - name: Install bundled dependencies (offline)
+        working-directory: source/homeworkServer
+        run: |
+          & .\.venv\Scripts\python.exe -m pip install --disable-pip-version-check --no-index --find-links=wheelhouse -r requirementsBuild.txt
+
+      - name: Run 21 Windows tests
+        working-directory: source/homeworkServer
+        run: |
+          & .\.venv\Scripts\python.exe -m unittest discover -s tests -v
+
+      - name: Build standalone EXE
+        working-directory: source/homeworkServer
+        run: >
+          & .\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean --onefile --windowed
+          --name homeworkServer
+          --add-data "templates;templates"
+          --add-data "static;static"
+          --add-data "config.json;."
+          --add-data "seatMapping.csv;."
+          teacherApp.py
+
+      - name: Test packaged EXE before publishing
+        working-directory: source/homeworkServer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path 'dist/homeworkServer.exe').Path
+          $process = Start-Process -FilePath $exe -ArgumentList '--self-test' -PassThru
+          if (!$process.WaitForExit(90000)) {
+            try { $process.Kill() } catch {}
+            throw 'Packaged EXE self-test timed out'
+          }
+          if (Test-Path 'dist/smokeTest.json') {
+            Get-Content 'dist/smokeTest.json' -Encoding UTF8
+            $report = Get-Content 'dist/smokeTest.json' -Encoding UTF8 -Raw | ConvertFrom-Json
+          } else { throw 'Packaged EXE did not create its smoke-test report' }
+          if ($process.ExitCode -ne 0 -or $report.ok -ne $true) { throw 'Packaged EXE self-test failed' }
+
+      - name: Prepare distribution
+        working-directory: source/homeworkServer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path release -Force | Out-Null
+          Copy-Item dist/homeworkServer.exe, dist/smokeTest.json, config.json, seatMapping.csv, userGuide.md -Destination release
+          $hash = (Get-FileHash -Algorithm SHA256 release/homeworkServer.exe).Hash.ToLowerInvariant()
+          "$hash  homeworkServer.exe" | Set-Content -Encoding ascii release/sha256.txt
+
+      - name: Upload Windows distribution
+        uses: actions/upload-artifact@v7
+        with:
+          name: homeworkServer-windows-x64
+          path: source/homeworkServer/release/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
